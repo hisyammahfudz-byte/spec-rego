@@ -10,12 +10,11 @@
 //
 // A term's or a literal's evaluator is the registry's `node` entry for its kind; an evaluator is normally a generator,
 // and a consumer may stop early, so never rely on running to the end. An error OPA reports is a thrown RegoError.
-// Collection terms are evaluated here, in the core, as the values they build are core values.
 
 import { InternalError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
-import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
+import { equal, isArray, isObject, isSet, objectOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -23,72 +22,9 @@ function evaluatorOf(kind) {
   return run;
 }
 
-function* evalItems(items, env, index, acc) {
-  if (index === items.length) {
-    yield [acc, env];
-    return;
-  }
-  for (const [val, e] of evaluate(items[index], env)) {
-    yield* evalItems(items, e, index + 1, [...acc, val]);
-  }
-}
-
-function* evalEntries(entries, env, index, acc) {
-  if (index === entries.length) {
-    yield [acc, env];
-    return;
-  }
-  const [keyTerm, valTerm] = entries[index];
-  for (const [k, e1] of evaluate(keyTerm, env)) {
-    for (const [v, e2] of evaluate(valTerm, e1)) {
-      yield* evalEntries(entries, e2, index + 1, [...acc, [k, v]]);
-    }
-  }
-}
-
-function* evalCollection(term, env) {
-  if (term.kind === 'ObjectTerm') {
-    for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
-  } else if (term.kind === 'SetTerm') {
-    for (const [vals, e] of evalItems(term.items, env, 0, [])) {
-      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
-      yield [setOf(vals), e];
-    }
-  } else {
-    for (const [vals, e] of evalItems(term.items, env, 0, [])) yield [arrayOf(vals), e];
-  }
-}
-
-const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
-
-// Interception. A leaf that lands over this core takes the evaluation of a node kind over without touching the
-// files that hold it: intercept(table, kind, run) puts `run` in front of what evaluate ('node'), match ('match') or
-// evalLiteral ('literal': a literal's kind, 'With' for one with modifiers, 'Not' for a negated one) does for nodes
-// of `kind`. `run` gets the same arguments and, last, `next`: a function of no argument that gives what the
-// evaluation before it gives. Several registrations of one kind chain, the latest asked first.
-const intercepts = new Map();
-
-/** Registers `run(node, env, next)` (`run(term, value, env, next)` for 'match') in front of the evaluation of `kind`. */
-export function intercept(table, kind, run) {
-  const key = `${table}:${kind}`;
-  intercepts.set(key, [...(intercepts.get(key) ?? []), run]);
-}
-
-function intercepted(table, kind, base, args) {
-  const chain = intercepts.get(`${table}:${kind}`);
-  if (chain === undefined) return base(...args);
-  const from = (i) => (i < 0 ? base(...args) : chain[i](...args, () => from(i - 1)));
-  return from(chain.length - 1);
-}
-
-function evaluateNode(term, env) {
-  if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
-  return evaluatorOf(term.kind)(term, env);
-}
-
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
-  return intercepted('node', term.kind, evaluateNode, [term, env]);
+  return evaluatorOf(term.kind)(term, env);
 }
 
 function* matchItems(items, values, env, index) {
@@ -115,11 +51,7 @@ function* matchObject(term, value, env, index) {
 }
 
 /** The envs under which `term` equals `value`. */
-export function match(term, value, env) {
-  return intercepted('match', term.kind, matchTerm, [term, value, env]);
-}
-
-function* matchTerm(term, value, env) {
+export function* match(term, value, env) {
   if (term.kind === 'ArrayTerm') {
     if (isArray(value) && value.length === term.items.length) {
       yield* matchItems(term.items, value, env, 0);
@@ -229,11 +161,6 @@ function* evalWith(literal, env) {
 
 /** The envs under which the body literal `literal` holds. */
 export function evalLiteral(literal, env) {
-  const kind = literal.with.length > 0 ? 'With' : literal.negated ? 'Not' : literal.kind;
-  return intercepted('literal', kind, evalLiteralNode, [literal, env]);
-}
-
-function evalLiteralNode(literal, env) {
   if (literal.with.length > 0) return evalWith(literal, env);
   if (literal.negated) return evalNot(literal, env);
   if (literal.kind === 'Some') return [env];
